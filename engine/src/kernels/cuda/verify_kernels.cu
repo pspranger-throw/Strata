@@ -895,8 +895,8 @@ struct ArgRow {
 };
 
 // grid (blocks, rows): block b scans [b * per_block, +per_block) of its row
-__global__ void argmax_rows_kernel(const float* __restrict__ logits, int n, int per_block, ArgRow* __restrict__ rows,
-                                   int32_t* out) {
+__global__ void argmax_rows_kernel(const float* __restrict__ logits, int n, int per_block, int idx_offset,
+                                   ArgRow* __restrict__ rows, float* __restrict__ out_val, int32_t* out) {
     const int row = (int) blockIdx.y, b = (int) blockIdx.x, nb = (int) gridDim.x;
     unsigned* counter = &rows[row].counter;
     float* pv = rows[row].v;
@@ -928,9 +928,21 @@ __global__ void argmax_rows_kernel(const float* __restrict__ logits, int n, int 
     }
     arg_block(bv, bi, n);
     if (threadIdx.x == 0) {
-        out[row] = bi < n ? bi : 0;   // no value above -inf: 0, as the one-block kernel
+        if (out_val != nullptr) out_val[row] = bv;
+        out[row] = bi < n ? (bi + idx_offset) : idx_offset;   // no value above -inf: first index in slice
         *counter = 0;
     }
+}
+
+__global__ void argmax_merge_halves_kernel(const float* __restrict__ v0, const int32_t* __restrict__ i0,
+                                           const float* __restrict__ v1, const int32_t* __restrict__ i1,
+                                           int n_rows, int32_t* __restrict__ out) {
+    const int r = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (r >= n_rows) return;
+    const float a = v0[r], b = v1[r];
+    const float ninf = __int_as_float(0xff800000);
+    if (!(a > ninf) && !(b > ninf)) { out[r] = 0; return; }
+    out[r] = (b > a) ? i1[r] : i0[r];
 }
 
 // a row's top-probability scratch: its counter, then its 32 warps' sums
@@ -975,8 +987,27 @@ void argmax_rows(const float* logits, int n_rows, int n, void* scratch, int32_t*
     const int nb = std::min(kArgMaxBlocks, std::max(1, (n + 4095) / 4096));
     const int per_block = (n + nb - 1) / nb;
     argmax_rows_kernel<<<dim3((unsigned) nb, (unsigned) n_rows), kArgThreads, 0, (cudaStream_t) stream>>>(
-        logits, n, per_block, (ArgRow*) scratch, out);
+        logits, n, per_block, 0, (ArgRow*) scratch, nullptr, out);
     check("argmax_rows");
+}
+
+void argmax_rows_val_idx(const float* logits, int n_rows, int n, int idx_offset, void* scratch, float* out_val,
+                         int32_t* out_idx, void* stream) {
+    if (n_rows <= 0 || n <= 0) return;
+    const int nb = std::min(kArgMaxBlocks, std::max(1, (n + 4095) / 4096));
+    const int per_block = (n + nb - 1) / nb;
+    argmax_rows_kernel<<<dim3((unsigned) nb, (unsigned) n_rows), kArgThreads, 0, (cudaStream_t) stream>>>(
+        logits, n, per_block, idx_offset, (ArgRow*) scratch, out_val, out_idx);
+    check("argmax_rows_val_idx");
+}
+
+void argmax_merge_halves(const float* v0, const int32_t* i0, const float* v1, const int32_t* i1, int n_rows,
+                         int32_t* out, void* stream) {
+    if (n_rows <= 0) return;
+    const int blocks = (n_rows + 255) / 256;
+    argmax_merge_halves_kernel<<<dim3((unsigned) blocks), 256, 0, (cudaStream_t) stream>>>(
+        v0, i0, v1, i1, n_rows, out);
+    check("argmax_merge_halves");
 }
 
 uint64_t row_top_prob_scratch_bytes(int n_rows) { return (uint64_t) n_rows * sizeof(TopRow); }
@@ -992,6 +1023,14 @@ void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int3
 uint64_t argmax_rows_scratch_bytes(int) { return 0; }
 void argmax_rows(const float*, int, int, void*, int32_t*, void*) {
     std::fprintf(stderr, "argmax_rows: not built for this backend\n");
+    std::exit(1);
+}
+void argmax_rows_val_idx(const float*, int, int, int, void*, float*, int32_t*, void*) {
+    std::fprintf(stderr, "argmax_rows_val_idx: not built for this backend\n");
+    std::exit(1);
+}
+void argmax_merge_halves(const float*, const int32_t*, const float*, const int32_t*, int, int32_t*, void*) {
+    std::fprintf(stderr, "argmax_merge_halves: not built for this backend\n");
     std::exit(1);
 }
 uint64_t row_top_prob_scratch_bytes(int) { return 0; }
@@ -1022,6 +1061,20 @@ void logits_nonfinite_rows(const float* logits, int n_rows, int n, uint32_t* fla
     logits_nonfinite_kernel<<<dim3((unsigned) kNonfiniteBlocks, (unsigned) n_rows), 256, 0, (cudaStream_t) stream>>>(
         logits, n, per_block, flags);
     check("logits_nonfinite_rows");
+}
+
+namespace {
+__global__ void or_u32_rows_kernel(uint32_t* __restrict__ dst, const uint32_t* __restrict__ src, int n) {
+    const int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < n) dst[i] |= src[i];
+}
+}  // namespace
+
+void or_u32_rows(uint32_t* dst, const uint32_t* src, int n, void* stream) {
+    if (n <= 0) return;
+    const int blocks = (n + 255) / 256;
+    or_u32_rows_kernel<<<dim3((unsigned) blocks), 256, 0, (cudaStream_t) stream>>>(dst, src, n);
+    check("or_u32_rows");
 }
 
 bool multi_block_head_ops() {
@@ -1440,7 +1493,7 @@ static_assert(kVerifyMaxT * 10 <= kResidentPlanMax, "resident_plan: one thread p
 // the parallel scan keeps one partial sum per warp in s_wsum[NT / 32] and packs (entries << 16 | groups) in an int
 static_assert(kResidentPlanMax <= 256 && kResidentPlanMax % 32 == 0, "resident_plan: at most 8 warps");
 static_assert(kResidentPlanMax < 32768, "resident_plan: the packed entry count must stay below 2^15");
-template <int NT>
+template <int NT, bool AllowPartial = false>
 __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
                                      int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
                                      long long blob, int32_t* __restrict__ pl, long long capx, uint32_t* skip,
@@ -1460,16 +1513,20 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
         eid = ids[tid];
         s_ids[tid] = eid;
         slot = (eid >= 0 && eid < n_expert) ? res[eid] : -1;
-        if (slot < 0) atomicOr(&s_bad, 1);
+        if constexpr (!AllowPartial) {
+            if (slot < 0) atomicOr(&s_bad, 1);
+        }
     }
     __syncthreads();
-    if (s_bad) {
-        if (tid == 0 && skip != nullptr) *skip = 0;
-        if (tid == 0 && skip == nullptr) {   // #871: the all-resident graph has no host plan to fall back on
-            pl[0] = 0; pl[1] = 0; pl[2] = 0;   // an empty plan: no expert runs on a stale pointer
-            if (plan_err != nullptr) { *plan_err = 1; __threadfence_system(); }
+    if constexpr (!AllowPartial) {
+        if (s_bad) {
+            if (tid == 0 && skip != nullptr) *skip = 0;
+            if (tid == 0 && skip == nullptr) {   // #871: the all-resident graph has no host plan to fall back on
+                pl[0] = 0; pl[1] = 0; pl[2] = 0;   // an empty plan: no expert runs on a stale pointer
+                if (plan_err != nullptr) { *plan_err = 1; __threadfence_system(); }
+            }
+            return;
         }
-        return;
     }
 
     int first_j = tid;
@@ -1520,7 +1577,7 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
         ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
         start[grp_idx] = ent_start;
     }
-    if (tid < n) {
+    if (tid < n && (!AllowPartial || slot >= 0)) {
         const int fj_warp = first_j >> 5;
         int fj_tot = s_excl[first_j];
 #pragma unroll
@@ -1532,18 +1589,17 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
         tok[out_idx] = tid / k;
     }
     if (tid == 0) {
-        int groups;
-        if constexpr (NW == 4) groups = (s_wsum[0] + s_wsum[1] + s_wsum[2] + s_wsum[3]) & 0xffff;   // (the 128-thread kernel as it was)
-        else {
-            groups = 0;
+        int groups = 0, entries = 0;
 #pragma unroll
-            for (int w = 0; w < NW; ++w) groups += s_wsum[w];
-            groups &= 0xffff;
+        for (int w = 0; w < NW; ++w) {
+            groups += (s_wsum[w] & 0xffff);
+            entries += (s_wsum[w] >> 16);
         }
-        start[groups] = n;
-        start2[0] = n;
+        const int final_entries = AllowPartial ? entries : n;
+        start[groups] = final_entries;
+        start2[0] = final_entries;
         counts[0] = groups;
-        counts[1] = n;
+        counts[1] = final_entries;
         counts[2] = 0;
         if (skip != nullptr) {
             __threadfence();
@@ -1780,18 +1836,34 @@ __global__ void copy_or_zero_kernel(float4* __restrict__ dst, const volatile flo
 
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
-                   long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err) {
-    if (n_entries > kResidentPlanNarrow) {   // a 9..16-row window (kResidentPlanMax == 256 only in a wide build)
-        if (kResidentPlanMax > kResidentPlanNarrow && n_entries <= kResidentPlanMax)
-            resident_plan_kernel<kResidentPlanMax><<<1, kResidentPlanMax, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off,
-                                                              blob, plan, capx, skip, ring, plan_err);
-        else {
-            std::fprintf(stderr, "resident_plan: %d entries, at most %d\n", n_entries, kResidentPlanMax);
-            std::exit(1);
+                   long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err,
+                   bool allow_partial) {
+    if (allow_partial) {
+        if (n_entries > kResidentPlanNarrow) {
+            if (kResidentPlanMax > kResidentPlanNarrow && n_entries <= kResidentPlanMax)
+                resident_plan_kernel<kResidentPlanMax, true><<<1, kResidentPlanMax, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off,
+                                                                  blob, plan, capx, skip, ring, plan_err);
+            else {
+                std::fprintf(stderr, "resident_plan: %d entries, at most %d\n", n_entries, kResidentPlanMax);
+                std::exit(1);
+            }
+        } else {
+            resident_plan_kernel<kResidentPlanNarrow, true><<<1, kResidentPlanNarrow, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off,
+                                                                  blob, plan, capx, skip, ring, plan_err);
         }
     } else {
-        resident_plan_kernel<kResidentPlanNarrow><<<1, kResidentPlanNarrow, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off,
-                                                              blob, plan, capx, skip, ring, plan_err);
+        if (n_entries > kResidentPlanNarrow) {
+            if (kResidentPlanMax > kResidentPlanNarrow && n_entries <= kResidentPlanMax)
+                resident_plan_kernel<kResidentPlanMax, false><<<1, kResidentPlanMax, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off,
+                                                                  blob, plan, capx, skip, ring, plan_err);
+            else {
+                std::fprintf(stderr, "resident_plan: %d entries, at most %d\n", n_entries, kResidentPlanMax);
+                std::exit(1);
+            }
+        } else {
+            resident_plan_kernel<kResidentPlanNarrow, false><<<1, kResidentPlanNarrow, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off,
+                                                                  blob, plan, capx, skip, ring, plan_err);
+        }
     }
     check("resident_plan");
 }
